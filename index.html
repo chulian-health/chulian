@@ -1166,6 +1166,7 @@ const FAQ = [
 ];
 
 let state = load();
+const REVIEW_BOOT_AT = Date.now();
 
 /* 页面打开时先记录现有复核为已读；之后新到的复核才会即时提醒 */
 state.reviewSeen = state.reviewSeen || {};
@@ -1254,8 +1255,13 @@ function reviewNotify(m, force){
   state.reviewSeen = state.reviewSeen || {};
   const hasSeen = Object.prototype.hasOwnProperty.call(state.reviewSeen, m.A1_member_id);
   const seen = state.reviewSeen[m.A1_member_id];
-  if(!hasSeen && !force){ state.reviewSeen[m.A1_member_id] = latest.review_id; return false; }
-  if(!force && latest.review_id === seen) return false;
+  if(!hasSeen && !force){
+    const at = Date.parse(latest.recorded_at || 0);
+    state.reviewSeen[m.A1_member_id] = latest.review_id;
+    if(!(at && at >= REVIEW_BOOT_AT - 2000)) return false;
+  } else if(!force && latest.review_id === seen){
+    return false;
+  }
   state.reviewSeen[m.A1_member_id] = latest.review_id;
   const coach = coachFor(m);
   const who = latest.recorded_by || (coach ? coach.name : '教练');
