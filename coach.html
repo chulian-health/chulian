@@ -129,6 +129,8 @@
   .tools .qr .qr-empty{width:148px;height:148px;display:flex;align-items:center;justify-content:center;
     text-align:center;color:#3a4250;font-size:11.5px;line-height:1.7;padding:10px}
   .tools .qr-note{text-align:center;color:var(--muted);font-size:11px;margin-bottom:6px}
+  #cp-card .kv{align-items:baseline}
+  #cp-draft{min-height:168px;line-height:1.7}
   @media (max-width:820px){
     body{display:flex;flex-direction:column;height:100dvh;overflow:hidden}
     .topbar{flex:0 0 auto;flex-wrap:wrap;align-items:center;gap:6px 10px;padding:10px 12px}
@@ -418,6 +420,186 @@ function currentReview(m) {
   return rs.length ? rs[rs.length - 1] : null;
 }
 
+/* ---------------- 教练端 Copilot v1：只读摘要 + 复核草稿（纯离线确定性模板，不调用模型/外网） ---------------- */
+const cpDraftEdits = {};
+function cpShortTime(iso){
+  if(!iso) return '—';
+  const d = new Date(iso);
+  if(isNaN(d)) return String(iso);
+  return d.toLocaleString('zh-CN', { timeZone:'Asia/Shanghai', year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', hour12:false });
+}
+function cpParseDay(s){
+  if(typeof s !== 'string') return null;
+  const m = s.trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if(!m) return null;
+  const d = new Date(+m[1], +m[2] - 1, +m[3]);
+  return isNaN(d) ? null : d;
+}
+function cpAdviceExpired(a, today){
+  if(!a) return false;
+  const until = cpParseDay(a.valid_until);
+  if(until) return until < today;
+  const issued = cpParseDay(a.date);
+  if(!issued) return false;
+  const x = new Date(issued.getTime());
+  x.setMonth(x.getMonth() + 12);
+  return x < today;
+}
+function cpMetric(label, val, suffix){
+  return label + ' ' + (val === undefined || val === null || val === '' ? '—' : val + suffix);
+}
+function cpGate(m){
+  const v = m.A16_last_verdict;
+  const red = (m.C4_followups || []).filter(f => (f.red_flags || []).length && !f.handled_at);
+  if(red.length){
+    const last = red[red.length - 1];
+    return '已锁住：随访红色信号（' + (last.red_flags || []).join('、') + '）待教练确认处理，处理前不生成新计划或预约';
+  }
+  if(!v) return '未填报：等待会员填报今日状态';
+  if(v.code === 'continue') return '可安排：继续训练（' + v.rule + '），按活动限制生成计划或预约';
+  if(v.code === 'review'){
+    const rv = currentReview(m);
+    if(rv && rv.decision === 'approved') return '可安排：复核已通过（' + (rv.recorded_by || '教练') + '），按计划执行，活动限制仍生效';
+    if(rv) return '不可安排：复核未通过（' + (rv.recorded_by || '教练') + '），未生成计划';
+    return '待复核：' + v.status + '（' + v.rule + '），复核通过前不生成计划、不能预约';
+  }
+  if(v.code === 'pause') return '不可安排：暂停活动（' + v.rule + '），不能通过复核解除';
+  if(v.code === 'missing') return '不可安排：补充资料（' + v.rule + '），补齐前不得生成正式计划';
+  return (v.status || '未知') + '（' + v.rule + '）';
+}
+function cpDataChecks(m, today){
+  const out = [];
+  const conf = m.A9_confirmation || {};
+  const restr = m.A9_restrictions || [];
+  const advice = m.A8_professional_advice || [];
+  if(!m.A5_experience) out.push('缺训练经验（A5）');
+  if(!m.A6_recent_activity) out.push('缺近期运动（A6）');
+  if(!restr.length && !['confirmed_none','not_provided'].includes(conf.status)) out.push('活动限制未确认（A9）');
+  if(conf.status === 'not_provided') out.push('活动限制为本人未提供，按保守边界执行');
+  if(conf.status === 'expired_only') out.push('活动限制仅来自已过期专业意见');
+  const b = m.B_current || {};
+  if(!b.recorded_at) out.push('缺今日到店记录时间（B1）');
+  else {
+    if(b.B3_fatigue === undefined || b.B3_fatigue === null) out.push('缺疲劳分数（B3）');
+    const sleepH = (b.B4_sleep_last || {}).hours;
+    if(sleepH === undefined || sleepH === null) out.push('缺昨晚睡眠（B4）');
+    if(!(b.B2_body_feeling && b.B2_body_feeling.text)) out.push('缺身体感受（B2）');
+  }
+  advice.forEach(a => {
+    if(cpAdviceExpired(a, today)) out.push('专业意见已过期（' + (a.advice_id || 'A8') + '，' + (a.valid_until ? '有效期至 ' + a.valid_until : '出具超过 12 个月') + '）');
+  });
+  const ids = new Set(advice.map(a => a.advice_id));
+  const dangling = restr.filter(r => r && r.ref && !ids.has(r.ref)).map(r => r.ref);
+  if(dangling.length) out.push('活动限制引用了不存在的专业意见：' + dangling.join('、'));
+  if((m.data_quality_conflicts || []).length) out.push('存在数据质量冲突 ' + m.data_quality_conflicts.length + ' 项，需核实');
+  return out;
+}
+function copilotSummaryLines(m){
+  const v = m.A16_last_verdict;
+  const b = m.B_current || {};
+  const feel = b.B2_body_feeling || {};
+  const visit = lastVisit(m);
+  const plan = lastPlan(m);
+  const fatigue = (b.B3_fatigue === undefined || b.B3_fatigue === null) ? (visit ? visit.fatigue : undefined) : b.B3_fatigue;
+  const sleepH = (b.B4_sleep_last && b.B4_sleep_last.hours !== undefined && b.B4_sleep_last.hours !== null) ? b.B4_sleep_last.hours : (visit ? visit.sleep_hours : undefined);
+  const pain = (feel && feel.pain_score !== undefined) ? feel.pain_score : undefined;
+  const completion = visit && visit.completion_pct !== undefined ? visit.completion_pct : undefined;
+  const completionText = completion === undefined ? '尚无离店反馈'
+    : ((b.B1_visit_id && visit.visit_id && visit.visit_id !== b.B1_visit_id) ? '上次 ' + completion + '%' : completion + '%');
+  const intakeTime = b.recorded_at || (visit && visit.recorded_at) || (v && v.at) || null;
+  const lastStore = (intakeTime || v)
+    ? (intakeTime ? cpShortTime(intakeTime) : '—') + ' · 判定 ' + (v ? (v.status + '（' + v.rule + '）') : '暂无判定') +
+      ' · ' + cpMetric('疲劳', fatigue, '/10') + ' · ' + cpMetric('睡眠', sleepH, 'h') + ' · ' + cpMetric('疼痛', pain, '/10') +
+      ' · 完成度 ' + completionText
+    : '暂无到店与判定记录';
+  const planText = plan
+    ? plan.version + '（' + plan.status + '）' + (plan.schedule ? ' · 每周 ' + (plan.schedule.days_per_week == null ? '—' : plan.schedule.days_per_week) + ' 次 / 每次 ' + (plan.schedule.minutes_per_session == null ? '—' : plan.schedule.minutes_per_session) + ' 分钟' : '')
+    : '尚未生成计划';
+  const fus = m.C4_followups || [];
+  const fu = fus.length ? fus[fus.length - 1] : null;
+  let fuText = '暂无随访记录';
+  if(fu){
+    const flags = fu.red_flags || [];
+    fuText = (fu.recorded_at ? String(fu.recorded_at).slice(0, 10) : '—') + ' · ' +
+      cpMetric('疼痛', fu.pain_score, '/10') + ' · ' + cpMetric('功能', fu.function_score, '/10') + ' · ' +
+      cpMetric('完成', fu.adherence_pct, '%') + ' · ' + cpMetric('睡眠', fu.sleep_hours, 'h') +
+      (fu.worsening ? ' · 自述加重' : '') + ' · ' +
+      (flags.length ? '红色信号：' + flags.join('、') + '（' + (fu.handled_at ? '已处理 · ' + (fu.handled_by || '教练') + (fu.handling ? '：' + fu.handling : '') : '待处理') + '）' : '无红色信号');
+    const openRed = fus.filter(f => (f.red_flags || []).length && !f.handled_at).length;
+    if(openRed > 1) fuText += '；共 ' + openRed + ' 条待处理';
+  }
+  const restr = (m.A9_restrictions || []).map(r => typeof r === 'string' ? r : [r.item, r.level].filter(Boolean).join(' · '));
+  const advice = (m.A8_professional_advice || []).slice(-1)[0];
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const checks = cpDataChecks(m, today);
+  return [
+    { k: '最近到店', v: lastStore },
+    { k: '门控状态', v: cpGate(m) },
+    { k: '当前计划', v: planText },
+    { k: '最近随访', v: fuText },
+    { k: '活动限制', v: restr.length ? restr.join('；') : '无已登记活动限制' },
+    { k: '专业意见', v: advice ? advice.content + '（' + (advice.by || '专业人员') + (advice.date ? ' · ' + advice.date : '') + '）' : '无专业意见' },
+    { k: '资料检查', v: checks.length ? checks.join('；') : '未见明显缺失或过期资料' }
+  ];
+}
+function copilotDraft(m){
+  const v = m.A16_last_verdict;
+  const b = m.B_current || {};
+  const feel = b.B2_body_feeling || {};
+  const visit = lastVisit(m);
+  const plan = lastPlan(m);
+  const rv = currentReview(m);
+  const fatigue = (b.B3_fatigue === undefined || b.B3_fatigue === null) ? (visit ? visit.fatigue : undefined) : b.B3_fatigue;
+  const sleepH = (b.B4_sleep_last && b.B4_sleep_last.hours !== undefined && b.B4_sleep_last.hours !== null) ? b.B4_sleep_last.hours : (visit ? visit.sleep_hours : undefined);
+  const pain = (feel && feel.pain_score !== undefined) ? feel.pain_score : undefined;
+  const vals = [cpMetric('疲劳', fatigue, '/10'), cpMetric('睡眠', sleepH, 'h'), cpMetric('疼痛', pain, '/10')].join('、');
+  const restr = (m.A9_restrictions || []).map(r => typeof r === 'string' ? r : [r.item, r.level].filter(Boolean).join('·'));
+  const advice = (m.A8_professional_advice || []).slice(-1)[0];
+  const fus = m.C4_followups || [];
+  const fu = fus.length ? fus[fus.length - 1] : null;
+  const red = fus.filter(f => (f.red_flags || []).length && !f.handled_at);
+  const lines = [];
+  lines.push('【复核意见草稿 · 需教练确认并签字，尚未提交】');
+  lines.push('会员：' + String(m.A2_display_name || '').replace(/（合成）/, '') + '（' + (m.A1_member_id || '') + '）');
+  if(v){
+    lines.push('本次判定：' + v.status + '（' + v.rule + '）；会员填报 ' + vals + '。');
+    if((v.reasons || []).length) lines.push('判定理由：' + v.reasons.join('；') + '。');
+  } else {
+    lines.push('本次判定：暂无（会员尚未填报今日状态）。');
+  }
+  if(Array.isArray(feel.acute_signals) && feel.acute_signals.length) lines.push('急性信号：' + feel.acute_signals.join('、') + '。');
+  if(red.length) lines.push('随访红色信号：' + red.map(f => (f.red_flags || []).join('、')).join('；') + '，尚未处理；处理前不安排新计划或预约。');
+  else if(fu) lines.push('最近随访：' + cpMetric('疼痛', fu.pain_score, '/10') + '、' + cpMetric('功能', fu.function_score, '/10') + '、' + cpMetric('完成', fu.adherence_pct, '%') + '、' + cpMetric('睡眠', fu.sleep_hours, 'h') + (fu.worsening ? '、自述加重' : '') + '；' + ((fu.red_flags || []).length ? '红色信号已处理：' + fu.red_flags.join('、') : '无红色信号') + '。');
+  if(advice) lines.push('专业意见：' + advice.content + '。');
+  lines.push('活动限制：' + (restr.length ? restr.join('；') : '无已登记活动限制') + '。');
+  lines.push('当前计划：' + (plan ? plan.version + '（' + plan.status + '）' : '尚未生成') + '。');
+  if(rv){
+    lines.push('本轮复核已记录：' + (rv.decision === 'approved' ? '通过' : '否决') + ' · ' + (rv.recorded_by || '教练') + ' · ' + fmtDateTime(rv.recorded_at) + '；以下仅为意见草稿，不会改动已记录复核。');
+  } else if(v && v.code === 'review'){
+    lines.push('建议结论：□ 通过　□ 否决（请教练核对后勾选，系统不会自动选择或提交）。');
+    lines.push('复核意见（请教练核对后修改）：已核对本次到店记录（' + vals + '）' + ((v.reasons || []).length ? '，触发「' + v.status + '」的依据：' + v.reasons.join('、') : '') + '。' + (restr.length ? '若确认通过，训练范围以现有活动限制为准：' + restr.join('；') + '。' : '若确认通过，按已确认的活动边界安排训练。') + '出现不适立即停止并重新评估；本次复核不替代医疗意见。');
+  } else if(v && v.code === 'continue'){
+    lines.push('当前判定为继续训练，无需常规复核。如需留档意见：按既有活动限制执行，出现不适立即停止。');
+  } else if(v && v.code === 'pause'){
+    lines.push('当前判定为暂停活动，规则不支持通过复核解除。意见草稿：维持暂停并联系专业人员处理，待身体恢复后重新填报。');
+  } else if(v && v.code === 'missing'){
+    lines.push('当前判定为补充资料。意见草稿：先补齐缺失资料再重新判定，补齐前不生成正式计划。');
+  } else {
+    lines.push('会员尚未填报今日状态，暂无可复核内容；请等待会员填报后再使用本草稿。');
+  }
+  lines.push('复核人（签字）：__________　工号：______　日期：______');
+  return lines.join('\n');
+}
+function cpDraftKey(m){
+  const v = m.A16_last_verdict || {};
+  const adv = (m.A8_professional_advice || []).slice(-1)[0] || {};
+  return [m.A1_member_id || '', v.at || '', v.code || '', (m.C5_reviews || []).length,
+    (m.C4_followups || []).map(f => (f.handled_at || '-')).join(','),
+    (m.A9_restrictions || []).map(r => typeof r === 'string' ? r : r.item).join(','),
+    adv.recorded_at || ''].join('|');
+}
+
 const PINS = { 'T-102': '0102', 'T-108': '0108' };
 let loggedCoach = sessionStorage.getItem('chulian-coach') || null;
 let coachId = loggedCoach || COACHES[0].id;
@@ -614,6 +796,21 @@ function renderDetail() {
       ' · 限制 ' + esc(((h.after && h.after.restrictions) || []).join('、') || '无')).join('<br>') + '</div>' : '') +
     '<div class="note">修改会追加一条带教练工号与时间的记录，不覆盖历史；下一次判定生效。</div></div>';
 
+  const cpKey = cpDraftKey(m);
+  const cpDraftText = Object.prototype.hasOwnProperty.call(cpDraftEdits, cpKey) ? cpDraftEdits[cpKey] : copilotDraft(m);
+  const cpHasForm = !!(v && v.code === 'review' && !rv);
+  const cpBlock = '<div class="card" id="cp-card"><h3 style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">AI 摘要 · 复核草稿 <span class="pill info">只读 · 离线模板</span> <span class="pill warn">草稿需教练确认/签字</span></h3>' +
+    copilotSummaryLines(m).map(x => '<div class="kv"><span class="k">' + esc(x.k) + '</span><span>' + esc(x.v) + '</span></div>').join('') +
+    '<label class="lab" style="margin-top:8px">复核意见草稿（可编辑；草稿，需教练确认/签字，不会自动提交）' +
+      '<textarea id="cp-draft" rows="8">' + esc(cpDraftText) + '</textarea></label>' +
+    '<div class="acts">' +
+      '<button class="btn" id="cp-copy">复制草稿</button>' +
+      (cpHasForm ? '<button class="btn" id="cp-fill">填入复核意见（不提交）</button>' : '') +
+      '<button class="btn" id="cp-regen">重新生成草稿</button>' +
+      '<span class="hint" id="cp-hint"></span>' +
+    '</div>' +
+    '<div class="note">摘要与草稿仅引用当前档案字段（离线模板，不调用外部模型）；不修改判定、不提交复核、不改活动限制或阈值。填入复核意见后仍需教练选择结论、核对签名并手动点击“提交复核”。</div></div>';
+
   box.innerHTML =
     '<div class="head"><h1>' + esc((m.A2_display_name || '').replace(/（合成）/, '')) + '</h1>' +
     '<span>' + esc(m.A1_member_id) + ' · 负责教练 ' + esc(coach.name) + '（' + esc(coach.id) + '）' + (goal ? ' · 目标 ' + esc(goal) : '') + '</span></div>' +
@@ -629,6 +826,7 @@ function renderDetail() {
            '<div class="kv"><span class="k">训练建议</span><span>' + esc(trainingAdvice(v, rv)) + '</span></div>'
          : '<div class="empty" style="padding:0">会员还没有填报今天的状态。</div>') +
     '</div>' +
+    cpBlock +
     reviewBlock +
     fuBlock +
     profBlock +
@@ -649,6 +847,41 @@ function renderDetail() {
     '</div>' +
     timeline +
     '<div class="note">演示环境：数据由本地服务同步；账号体系为演示级口令，真实部署需要接入场馆账号。数据版本 v3.3。</div>';
+
+  const cpTa = document.getElementById('cp-draft');
+  const cpHint = document.getElementById('cp-hint');
+  if (cpTa) cpTa.addEventListener('input', () => { cpDraftEdits[cpKey] = cpTa.value; });
+  const cpRegen = document.getElementById('cp-regen');
+  if (cpRegen) cpRegen.onclick = () => {
+    delete cpDraftEdits[cpKey];
+    if (cpTa) cpTa.value = copilotDraft(m);
+    if (cpHint) { cpHint.textContent = '已按当前档案重新生成草稿（未保存、未提交）。'; cpHint.className = 'hint'; }
+  };
+  const cpCopy = document.getElementById('cp-copy');
+  if (cpCopy) cpCopy.onclick = () => {
+    const text = cpTa ? cpTa.value : '';
+    const done = ok => { if (cpHint) { cpHint.textContent = ok ? '草稿已复制（未提交任何记录）。' : '复制失败，请手动选择文本框内容复制。'; cpHint.className = 'hint' + (ok ? '' : ' bad'); } };
+    const fallback = () => {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      let ok = false;
+      try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+      ta.remove();
+      done(ok);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(() => done(true)).catch(fallback);
+    else fallback();
+  };
+  const cpFill = document.getElementById('cp-fill');
+  if (cpFill) cpFill.onclick = () => {
+    const rvNote = document.getElementById('rv-note');
+    if (!cpTa || !rvNote) { if (cpHint) { cpHint.textContent = '当前没有待提交的复核表单，草稿仅可复制。'; cpHint.className = 'hint'; } return; }
+    rvNote.value = cpTa.value;
+    if (cpHint) { cpHint.textContent = '已填入下方复核意见框，尚未提交；请核对内容、选择结论并手动点击“提交复核”。'; cpHint.className = 'hint'; }
+    rvNote.focus();
+  };
 
   const profEdit = document.getElementById('prof-edit');
   if (profEdit) profEdit.onclick = () => {
