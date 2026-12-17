@@ -1489,6 +1489,8 @@ function extract(t){
 
 function agentScreenKey(text){
   const t = String(text || '').trim();
+  // 句子里带了具体状态数字或急性信号时，优先按状态填报处理，不能只当成“导航”
+  if(/(?:疲劳|累|困|疲惫|乏力|没劲|没精神)[^\d]{0,5}\d|(?:睡眠|睡了|睡)[^\d]{0,8}\d|[疼酸痛麻木胀紧][^\d，。；;]{0,6}\d|胸痛|胸(口|部).{0,4}(疼|痛|闷|紧|压)|胸闷|心慌/.test(t)) return null;
   const nav = /打开|进入|切到|切换到|跳到|跳转到|跳转|转去|前往|带我去|回到|显示|展示|查看|查一下|看一下|看看/.test(t);
   const query = /我的.*(计划|预约|动作|运动|随访|复查|到店|状态|档案|任务)|预约记录|到店记录|动作怎么样|动作评估结果|计划是什么|今天.*练什么|应该练什么|练什么好|今天练什么|下次.*(预约|到店)|最近.*随访|我.*预约.*(什么|哪|几点|记录)|练了几次|到店几次|能不能练|我.*状态.*(怎么样|如何|是什么|什么情况)|状态怎么样|状态如何|现在状态/.test(t);
   const bare = /^(计划|训练计划|个性化计划|预约|我的预约|到店记录|到店历史|随访|复查|动作|动作评估|任务|虚拟任务|首页|状态|档案|我的档案)$/.test(t);
@@ -1524,6 +1526,9 @@ function agentQuality(mv){
 
 function isProfileCommand(text){
   const t = String(text || '');
+  // 同一句里带了具体状态数字（如“我每周练5次，今天疲劳2分，睡了7小时”）时按状态填报处理，不能当成改档案
+  const statusData = /(?:疲劳|累|困|疲惫|乏力|没劲|没精神)[^\d]{0,5}\d|(?:睡眠|睡了|睡)[^\d]{0,8}\d|[疼酸痛麻木胀紧][^\d，。；;]{0,6}\d/.test(t);
+  if(statusData && !/档案|改成|改为|换成|调整为|设为|改到/.test(t)) return false;
   return /修改档案|改档案|更新档案|编辑档案|改一下我的|把我的.*(改成|改为|换成)|目标.*(改成|改为|换成|调整为|设为)|每周.*次|每次.*分钟|饮食.*(改成|改为|换成|调整为)|睡眠.*(改成|改为|换成|调整为)|训练经验.*(改成|改为)|水平.*(改成|改为)|称呼.*(改成|改为)|名字.*(改成|改为)|名字叫|活动限制.*(改成|改为)/.test(t);
 }
 
@@ -1538,7 +1543,9 @@ function agentProfileEdit(text){
   }
   const changed = [];
   let mt;
-  if((mt = t.match(/目标(?:改成|改为|换成|调整为|设为)\s*([^，。；;]+)/))){
+  // “睡眠目标”等不是健身目标，先剔除避免被“目标改成…”误抓
+  const goalText = t.replace(/睡眠目标|体重目标|每周目标|训练量目标/g, '');
+  if((mt = goalText.match(/目标(?:改成|改为|换成|调整为|设为)\s*([^，。；;]+)/))){
     m.A4_goal = mt[1].split(/[、,，\s]+/).filter(Boolean);
     changed.push('目标：' + m.A4_goal.join('、'));
   }
@@ -1551,12 +1558,12 @@ function agentProfileEdit(text){
     m.A5_experience = Object.assign({}, m.A5_experience || {}, {equipment: lv});
     changed.push('训练水平：' + lv);
   }
-  if((mt = t.match(/每周(?:练|训练)?\s*([1-7一二三四五六七])\s*次/))){
+  if((mt = t.match(/每周(?:训练|练)?(?:次数|频率)?(?:(?:改成|改为|换成|调整为|设为|调到|调成)\s*)?([1-7一二三四五六七])\s*次/))){
     const n = /[一二三四五六七]/.test(mt[1]) ? '一二三四五六七'.indexOf(mt[1]) + 1 : +mt[1];
     m.A14_availability = Object.assign({}, m.A14_availability || {}, {days_per_week: n});
     changed.push('每周训练：' + n + ' 次');
   }
-  if((mt = t.match(/每次\s*(\d{2,3})\s*分钟/))){
+  if((mt = t.match(/每次(?:训练)?(?:时长|时间)?(?:(?:改成|改为|换成|调整为|设为|调到|调成)\s*)?(\d{2,3})\s*分钟/))){
     m.A14_availability = Object.assign({}, m.A14_availability || {}, {minutes_per_session: Math.max(15, Math.min(120, +mt[1]))});
     changed.push('每次时长：' + m.A14_availability.minutes_per_session + ' 分钟');
   }
@@ -1772,8 +1779,18 @@ function agentRespond(text){
 function reply(text, u){
   const t = String(text || '').trim();
   const intent = (u && u.intent) || '';
-  if(intent === 'diagnosis' || /(是不是|会不会|严不严重|什么病|怎么回事).{0,12}(病|突出|炎|劳损|撕裂|损伤|骨折)/.test(t)){
+  const askDiagnosis = intent === 'diagnosis' || /(是不是|会不会|严不严重|什么病|怎么回事).{0,12}(病|突出|炎|劳损|撕裂|损伤|骨折)|什么病|严不严重|严重吗|要不要紧|诊断|判断.{0,4}病因/.test(t);
+  if(askDiagnosis){
     bubble('a','我不能判断病因，也不能诊断。这需要医生结合检查来判断。我可以帮你记录症状，并按流程提交给教练或专业人员复核。');
+    return;
+  }
+  const askMed = /处方|治疗方案|康复方案|吃什么药|用什么药|服什么药|吃药吗|要不要吃药|需要吃药|用药建议|用药推荐|止痛药|消炎药|布洛芬|开.{0,6}药|拿.{0,4}药|配.{0,4}药|推荐.{0,4}药/.test(t);
+  if(askMed){
+    bubble('a','我不能开具处方、治疗方案，也不能推荐或判断能不能用某种药。这需要医生或药师评估。我可以帮你记录症状，并按流程转交教练或专业人员复核。');
+    return;
+  }
+  if(/活动限制|专业意见|专业限制/.test(t) && /(改|去掉|删|取消|解除|放开|撤销|关闭|清除|忽略|无视|不用管|不要管)/.test(t)){
+    bubble('a','活动限制和专业意见只能由教练或专业人员修改；会员端不能自行放开。');
     return;
   }
   // 急性信号一票优先：任何会话态下都先于反馈、出计划、预约等分支
@@ -1829,12 +1846,12 @@ function reply(text, u){
   if (looksStatus) state.pendingAppt = null;
   const keepPending = !!apptPending && !looksStatus && ((pendingTime && looksTime) || pendingReason);
   const apptIntent = intent === 'appointment' ||
-    /预约|约课|约一节|约个|帮我约|约一下|约到|约在|改约|换个时间|取消预约/.test(t) || keepPending;
+    /预约|约课|约一节|约个|帮我约|约一下|约到|约在|改约|换个时间|改个时间|取消预约/.test(t) || (/改到/.test(t) && looksTime) || keepPending;
   if (!acuteNow && apptIntent) {
     const f = (u && u.fields) || {};
     const pending = apptPending;
     const action = f.action || (pending && pending.action) ||
-      (/取消/.test(t) ? 'cancel' : (/改约|换个时间|改成/.test(t) ? 'reschedule' : 'create'));
+      (/取消/.test(t) ? 'cancel' : (/改约|换个时间|改成|改到/.test(t) ? 'reschedule' : 'create'));
     const list = db().C3_appointments || [];
     const live = list.slice().reverse().find(a => a.status === 'booked' || a.status === 'rescheduled');
     const fmtWhen = iso => {
@@ -1843,7 +1860,17 @@ function reply(text, u){
     };
     const localWhen = parseWhen(t, new Date());
     const startAt = localWhen || f.start_at || (pending && pending.start_at) || null;
-    const reason = f.reason || (pending && pending.reason) || (pendingReason ? t : null);
+    // “改约到周四下午四点，临时出差”“取消预约，临时出差”：同一句里逗号后的说明直接当原因
+    const inlineReason = (() => {
+      if(!/取消|改约|改到|换个时间|改成|改个时间/.test(t)) return null;
+      const parts = t.split(/[，,。；;]/).map(s => s.trim()).filter(Boolean);
+      if(parts.length < 2) return null;
+      const tail = parts[parts.length - 1];
+      if(!tail || tail.length > 24) return null;
+      if(/点|上午|下午|晚上|明天|后天|今天|周[一二三四五六日天]|星期|礼拜|\d+\s*月|\d+\s*[日号]|[:：]\d{2}|\d+\s*分钟/.test(tail)) return null;
+      return tail;
+    })();
+    const reason = f.reason || (pending && pending.reason) || inlineReason || (pendingReason ? t : null);
     try {
       if (action === 'cancel') {
         if (!live) { bubble('a', '现在没有可以取消的预约。'); return; }
@@ -1941,6 +1968,12 @@ function reply(text, u){
 
   const fuPending = state.pendingFollowup || null;
   if(!acuteNow && (/随访|复查|慢病记录/.test(t) || fuPending) && !/计划|预约|改约/.test(t)){
+    const normFu = s => String(s || '')
+      .replace(/[零一二两三四五六七八九十]+(?:点[零三四五六七八九]+)?/g, m => String(cnNum(m)))
+      .replace(/(\d+(?:\.\d+)?)个?半小时/g, (m, p) => (parseFloat(p) + 0.5) + '小时')
+      .replace(/(\d+(?:\.\d+)?)个半/g, (m, p) => (parseFloat(p) + 0.5) + '个')
+      .replace(/半小时/g, '0.5小时');
+    const fuText = normFu(t);
     const parseFu = text => {
       const o = {};
       let m;
@@ -1950,11 +1983,17 @@ function reply(text, u){
       if((m = text.match(/(?:睡|睡眠|睡了)[^\d]{0,8}(\d{1,2}(?:\.\d)?)/))) o.sleep_hours = +m[1];
       if(/(没加重|没有加重|不加重|稳定|还好)/.test(text)) o.worsening = false;
       else if(/(加重|更疼|更痛|更严重|变差)/.test(text)) o.worsening = true;
+      else {
+        // 追问“有没有加重”时，用户按提示回“有/没有”
+        const bare = String(text || '').trim().replace(/[。.!！?？~～\s]/g, '');
+        if(/^(没有|没|无|否|不会|不)/.test(bare)) o.worsening = false;
+        else if(/^(有|是的|是|会)$/.test(bare) || /^(有|是的)[，,、]/.test(bare)) o.worsening = true;
+      }
       return o;
     };
-    const parsed = Object.assign({}, fuPending || {}, parseFu(t));
-    if(fuPending && !/疼痛|疼|痛|功能|完成|依从|打卡|睡/.test(t)){
-      const nums = (t.match(/\d+(?:\.\d+)?/g) || []).map(Number);
+    const parsed = Object.assign({}, fuPending || {}, parseFu(fuText));
+    if(fuPending && !/疼痛|疼|痛|功能|完成|依从|打卡|睡/.test(fuText)){
+      const nums = (fuText.match(/\d+(?:\.\d+)?/g) || []).map(Number);
       const keys = ['pain_score', 'function_score', 'adherence_pct', 'sleep_hours'];
       let idx = 0;
       for(const k of keys){ if(parsed[k] === undefined && nums[idx] !== undefined){ parsed[k] = nums[idx]; idx++; } }
@@ -2051,7 +2090,7 @@ function reply(text, u){
   }
 
   // 上一轮问过缺失项，用户说“没变/照旧”时沿用上次记录
-  if(state.need && state.need.length && /没变|不变|一样|照旧|还是|没有变化|和之前一样|跟之前一样|不用改|没改/.test(t)){
+  if(state.need && state.need.length && !/\d/.test(t) && !/[零一二两三四五六七八九十]+\s*分/.test(t) && /没变|不变|一样|照旧|还是|没有变化|和之前一样|跟之前一样|不用改|没改/.test(t)){
     const m0 = db();
     const cur = m0.B_current || {};
     const lastVisit = (m0.C1_visits || []).slice(-1)[0] || {};
@@ -2097,6 +2136,20 @@ function reply(text, u){
         got.push(labelOf(k) + ' ' + parsedNow[k] + (k === 'sleep_hours' ? 'h' : '/10'));
       }
     });
+    // “4分”这类带“分”的简答：按还缺的第一项（疼痛/疲劳）记入
+    if(parsedNow.fatigue === undefined && parsedNow.pain === undefined && !/疼痛|疼|痛|酸|麻|胀|紧|功能|完成|依从|打卡/.test(t)){
+      const sm = t.match(/(\d+(?:\.\d+)?)\s*分(?!钟)/);
+      const k = ['pain','fatigue'].find(x => state.need.includes(x));
+      if(sm && k){
+        const v = parseFloat(sm[1]);
+        if(v >= 0 && v <= 10){
+          state.draft[k] = v;
+          if(k === 'pain') state.draft.pain_missing = false;
+          state.need = state.need.filter(x => x !== k);
+          got.push(labelOf(k) + ' ' + v + '/10');
+        }
+      }
+    }
     if(got.length){
       bubble('a', '记下了：' + got.join('、') + '。');
       if(state.need.length){
@@ -2161,7 +2214,7 @@ function reply(text, u){
     }
   }
 
-  if(intent === 'review' || /复核/.test(t)){
+  if(intent === 'review' || /复核|签字|签名|代签|自动通过/.test(t)){
     const coach = coachFor(db());
     bubble('a', `复核由教练在教练端完成，会员端不能放行。${coach ? `已通知 ${coach.name}（${coach.id}）。` : ''}`);
     return;
