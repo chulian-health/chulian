@@ -172,6 +172,25 @@
   .card h3{margin:0;font-size:13px;font-weight:600;color:var(--ink2);letter-spacing:.01em}
   .card-h{display:flex;align-items:center;gap:10px;margin-bottom:12px}
   .card-h .right{margin-left:auto;font:11.5px var(--mono);color:var(--muted)}
+  /* 待办 / 下一步 */
+  .todo-list{display:flex;flex-direction:column;gap:8px}
+  .todo-item{display:flex;align-items:flex-start;gap:10px;padding:10px 12px;border-radius:14px;border:1px solid rgba(255,255,255,.10);background:rgba(255,255,255,.05)}
+  .todo-item .todo-dot{width:8px;height:8px;border-radius:50%;margin-top:7px;flex:0 0 8px;background:rgba(255,255,255,.35)}
+  .todo-item.p1 .todo-dot{background:#ff6b5e;box-shadow:0 0 8px rgba(255,107,94,.55)}
+  .todo-item.p2 .todo-dot{background:#ffc96b}
+  .todo-item.p3 .todo-dot{background:#8fb3d9}
+  .todo-item.p4 .todo-dot{background:#7cf6df}
+  .todo-item.p5 .todo-dot{background:#c9a7ff}
+  .todo-item.p6 .todo-dot{background:#8fe3c3}
+  .todo-item .todo-main{flex:1;min-width:0}
+  .todo-item .todo-title{font-size:13.5px;font-weight:600;color:#fff;line-height:1.5}
+  .todo-item .todo-reason{font-size:12px;color:var(--muted);line-height:1.6;margin-top:2px;word-break:break-word}
+  .todo-item .act{flex:0 0 auto;white-space:nowrap}
+  .todo-empty{font-size:12.5px;color:var(--muted);line-height:1.7;padding:2px 0}
+  @media (max-width:720px){
+    .todo-item{flex-wrap:wrap}
+    .todo-item .act{margin-left:18px}
+  }
   .verdict-head{display:flex;align-items:center;gap:10px;margin-bottom:10px}
   .pill{display:inline-flex;align-items:center;height:26px;padding:0 12px;border-radius:999px;font-size:13px;font-weight:600}
   .pill.ok{background:rgba(52,199,89,.18);color:#7BE3A2}
@@ -482,6 +501,11 @@
     <p class="sh-sub" id="screenSub">状态指数、今日判定与教练复核。</p>
     <div class="sh-hint">上滑查看详情 <span>↑</span></div>
   </div>
+  <section class="card todo-card" id="todoCard" data-screen="home" aria-label="待办与下一步">
+    <div class="card-h"><h3>待办 · 下一步</h3><span class="right" id="todoCount"></span></div>
+    <div id="todoBody"><div class="todo-empty">暂无待办。</div></div>
+  </section>
+
   <section class="card chatcard" data-screen="home">
     <div class="chat-head"><b>初练</b><span>会员健康档案助手</span></div>
     <div class="log"><div class="wrap" id="wrap"></div></div>
@@ -816,6 +840,122 @@ function planGate(db, ev){
   if(ev.status_code === 'pause') return [false, '当前为「暂停活动」（'+ev.rule+'），属于急性信号或未到期禁训，不能通过复核解除；请暂停本次安排，待身体恢复后重新填报'];
   if(ev.status_code === 'missing') return [false, '当前为「补充资料」，资料不完整时不得生成正式计划；请先补齐后再评估'];
   return [false, '当前为「'+ev.status+'」，未通过复核，不能生成正式计划'];
+}
+
+/* ---------------- 会员端主动待办（Open Loops）：只读汇总，不改判定/门控/状态 ---------------- */
+function todoParseDay(s){
+  if(typeof s !== 'string') return null;
+  const m = s.trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if(!m) return null;
+  const d = new Date(+m[1], +m[2] - 1, +m[3]);
+  if(isNaN(d)) return null;
+  d.setHours(0, 0, 0, 0);
+  return d;
+}
+function computeMemberTodos(m, now){
+  const out = [];
+  if(!m) return out;
+  now = now || new Date();
+  const v = m.A16_last_verdict || null;
+  const b = m.B_current || {};
+  const fus = m.C4_followups || [];
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+
+  // 1. 未处理红色信号 / 随访异常（最高）
+  const openRed = fus.filter(f => (f.red_flags || []).length && !f.handled_at);
+  if(openRed.length){
+    const lastRed = openRed[openRed.length - 1];
+    out.push({
+      key: 'red', priority: 1, title: '随访出现红色信号',
+      reason: (lastRed.red_flags || []).join('、') + (openRed.length > 1 ? '（共 ' + openRed.length + ' 条待处理）' : '') +
+        '；需教练确认处理，处理前不能生成新计划或新建预约。',
+      action: { type: 'screen', value: 'followup', label: '查看随访' }
+    });
+  }
+
+  // 2. 今日尚未填报状态
+  const recDay = b.recorded_at ? new Date(b.recorded_at) : null;
+  const vDay = v && v.at ? new Date(v.at) : null;
+  const reportedToday = !!((recDay && !isNaN(recDay) && recDay.toDateString() === now.toDateString()) ||
+    (vDay && !isNaN(vDay) && vDay.toDateString() === now.toDateString()));
+  if(!reportedToday){
+    out.push({
+      key: 'report', priority: 2, title: '今日尚未填报状态',
+      reason: '今天还没有填报状态；说一句今天的感觉，规则引擎才能判断今天能不能练。',
+      action: { type: 'fill', value: '今天状态：疲劳__分，睡了__小时，没有不适', label: '填入填报参考句' }
+    });
+  }
+
+  // 3. 已提交待教练复核
+  const visitId = b.B1_visit_id || '';
+  const rv = visitId ? latestReview(m, visitId) : null;
+  if(v && v.code === 'review' && !rv){
+    const coach = coachFor(m);
+    out.push({
+      key: 'await_review', priority: 3, title: '已提交，等待教练复核',
+      reason: (coach ? '已提交给 ' + coach.name + '（' + coach.id + '）' : '已提交给教练') + '；复核通过前不生成计划、不能预约。',
+      action: { type: 'screen', value: 'state', label: '查看今日状态' }
+    });
+  }
+
+  // 4. 复核已通过、尚未生成计划（门控未放行时不提示）
+  if(v && v.code === 'review' && rv && rv.decision === 'approved' && !(m.C2_plans || []).length){
+    let gateOk = false;
+    try { gateOk = planGate(m, assess(m))[0]; } catch(e) { gateOk = false; }
+    if(gateOk){
+      out.push({
+        key: 'plan_after_review', priority: 4, title: '复核已通过，尚未生成计划',
+        reason: (rv.recorded_by || '教练') + ' 已复核通过；按流程可以生成个性化计划了。',
+        action: { type: 'fill', value: '出计划', label: '填入“出计划”' }
+      });
+    }
+  }
+
+  // 5. 随访复查：只看最新一条随访里现有的 next_review 字段；没有该字段就不提示，不臆造到期规则
+  const lastFu = fus.length ? fus[fus.length - 1] : null;
+  const nrDay = lastFu && lastFu.next_review ? todoParseDay(lastFu.next_review) : null;
+  if(nrDay && !openRed.length){
+    const diff = Math.round((nrDay.getTime() - today.getTime()) / 86400000);
+    if(diff < 0){
+      out.push({
+        key: 'followup_due', priority: 5, title: '随访复查已到期',
+        reason: '上次随访安排的下次复查日期是 ' + lastFu.next_review + '，已过 ' + (-diff) + ' 天。',
+        action: { type: 'screen', value: 'followup', label: '去记录随访' }
+      });
+    } else if(diff === 0){
+      out.push({
+        key: 'followup_due', priority: 5, title: '今天需要随访复查',
+        reason: '上次随访安排的下次复查日期是今天（' + lastFu.next_review + '）。',
+        action: { type: 'screen', value: 'followup', label: '去记录随访' }
+      });
+    } else {
+      out.push({
+        key: 'followup_scheduled', priority: 5, title: '已安排下次随访复查',
+        reason: '下次复查日期：' + lastFu.next_review + '（还有 ' + diff + ' 天）。',
+        action: { type: 'screen', value: 'followup', label: '查看随访' }
+      });
+    }
+  }
+
+  // 6. 即将到来的预约
+  const appts = (m.C3_appointments || [])
+    .filter(a => (a.status === 'booked' || a.status === 'rescheduled') && Date.parse(a.start_at || '') > now.getTime())
+    .sort((a, c) => Date.parse(a.start_at) - Date.parse(c.start_at));
+  if(appts.length){
+    const a = appts[0];
+    const d = new Date(a.start_at);
+    const whenTxt = isNaN(d) ? String(a.start_at)
+      : d.toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
+    out.push({
+      key: 'appointment', priority: 6, title: '即将到来的预约',
+      reason: whenTxt + ' · ' + (a.service || '训练') + ' · 教练 ' + (a.coach || '—') +
+        (appts.length > 1 ? '（共 ' + appts.length + ' 个有效预约）' : ''),
+      action: { type: 'screen', value: 'appointment', label: '查看预约' }
+    });
+  }
+
+  out.sort((a, c) => a.priority - c.priority);
+  return out;
 }
 function planMenu(db, sets, minutes){
   const restrText = (db.A9_restrictions || []).map(r => String(r.item || '')).join(' ');
@@ -3552,11 +3692,55 @@ setTimeout(consumeReviewReceipt, 900);
     }
   }
 
+  function todoFillInput(text){
+    ['input', 'input2'].forEach(id => {
+      const el = $(id);
+      if(!el) return;
+      if(!el.value.trim()) el.value = text;
+      el.style.height = 'auto';
+      el.style.height = Math.min(110, el.scrollHeight) + 'px';
+    });
+    const i1 = $('input');
+    const hero = $('hero');
+    if(hero && hero.scrollIntoView) hero.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    if(i1) i1.focus({ preventScroll: true });
+  }
+  function renderTodos(){
+    const box = $('todoBody');
+    if(!box) return;
+    let m = null;
+    try { m = api().db(); } catch(e) { m = null; }
+    const todos = m ? computeMemberTodos(m, new Date()) : [];
+    const cnt = $('todoCount');
+    if(cnt) cnt.textContent = todos.length ? todos.length + ' 项' : '';
+    if(!todos.length){
+      box.innerHTML = '<div class="todo-empty">暂无待办。有新判定、复核或随访安排时会出现在这里。</div>';
+      return;
+    }
+    box.innerHTML = '<div class="todo-list">' + todos.map(t =>
+      '<div class="todo-item p' + t.priority + '" data-todo="' + esc(t.key) + '">' +
+        '<span class="todo-dot" aria-hidden="true"></span>' +
+        '<div class="todo-main"><div class="todo-title">' + esc(t.title) + '</div><div class="todo-reason">' + esc(t.reason) + '</div></div>' +
+        '<button class="act" type="button" data-todo-act="' + esc(t.action.type) + '" data-todo-value="' + esc(t.action.value) + '">' + esc(t.action.label) + '</button>' +
+      '</div>').join('') + '</div>';
+    box.querySelectorAll('[data-todo-act]').forEach(btn => {
+      btn.onclick = () => {
+        const type = btn.getAttribute('data-todo-act');
+        const value = btn.getAttribute('data-todo-value') || '';
+        if(type === 'screen'){
+          if(typeof window.__showScreen === 'function') window.__showScreen(value);
+        } else if(type === 'fill'){
+          todoFillInput(value);
+        }
+      };
+    });
+  }
+
   function render(){
     if(!api() || !api().db()) return;
     ['ap-hint','mv-hint','q-hint','fl-hint'].forEach(id => hint(id, ''));
     ensureDefaults(); fillSelects();
-    renderAppointment(); renderMovement(); renderQuest(); renderFollowup(); renderDrawer();
+    renderAppointment(); renderMovement(); renderQuest(); renderFollowup(); renderDrawer(); renderTodos();
   }
 
   function renderAppointment(){
