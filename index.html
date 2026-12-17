@@ -112,8 +112,6 @@
   .coachline{margin-top:12px;padding-top:10px;border-top:1px solid rgba(255,255,255,.08);font-size:12px;color:var(--muted)}
   .coachline b{color:var(--ink2);font-weight:500}
   .coachline:empty{display:none}
-  #offline{position:fixed;top:66px;right:14px;z-index:90;display:none;padding:5px 10px;border-radius:999px;
-    font-size:11.5px;color:#ffd9a8;border:1px solid rgba(245,182,90,.4);background:rgba(30,24,14,.9)}
   .member .av{width:20px;height:20px;border-radius:50%;background:#fff;color:#0B0E13;display:grid;place-items:center;font-size:10.5px;font-weight:600}
   .topbar.solid .member .av{background:#fff;color:#0B0E13}
   .member .nm{font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -235,7 +233,7 @@
     background:rgba(255,120,90,.10);color:#ffb4a8;font-size:12.5px;line-height:1.6}
   .video-assess{margin-top:16px;padding-top:14px;border-top:1px solid rgba(255,255,255,.10)}
   .va-head{display:flex;justify-content:space-between;gap:10px;margin-bottom:8px;flex-wrap:wrap}
-  .va-head .tt{font-size:12px;color:var(--muted);letter-spacing:.06em}
+  .va-head .tt{font-size:12px;color:var(--muted)}
   .va-head .va-note{font-size:11px;color:var(--muted)}
   .va-stage{position:relative;margin:8px 0;border-radius:12px;overflow:hidden;background:#000;max-height:260px}
   .va-stage video{display:block;width:100%;height:auto;max-height:260px;object-fit:contain}
@@ -454,7 +452,6 @@
 </aside>
 
 <canvas id="stage"></canvas>
-<div id="offline">未连接服务 · 本地模式</div>
 
 <header class="hero" id="hero">
   <div class="media" id="heroMedia"></div>
@@ -1170,6 +1167,15 @@ const FAQ = [
 
 let state = load();
 
+/* 页面打开时先记录现有复核为已读；之后新到的复核才会即时提醒 */
+state.reviewSeen = state.reviewSeen || {};
+(state.members || []).forEach(m => {
+  if(!Object.prototype.hasOwnProperty.call(state.reviewSeen, m.A1_member_id)){
+    const latest = (m.C5_reviews || []).slice(-1)[0];
+    state.reviewSeen[m.A1_member_id] = latest ? latest.review_id : '';
+  }
+});
+
 function load(){
   try{
     const raw = localStorage.getItem(KEY);
@@ -1246,8 +1252,9 @@ function reviewNotify(m, force){
   const latest = rs.slice(-1)[0];
   if(!latest) return false;
   state.reviewSeen = state.reviewSeen || {};
+  const hasSeen = Object.prototype.hasOwnProperty.call(state.reviewSeen, m.A1_member_id);
   const seen = state.reviewSeen[m.A1_member_id];
-  if(!seen && !force){ state.reviewSeen[m.A1_member_id] = latest.review_id; return false; }
+  if(!hasSeen && !force){ state.reviewSeen[m.A1_member_id] = latest.review_id; return false; }
   if(!force && latest.review_id === seen) return false;
   state.reviewSeen[m.A1_member_id] = latest.review_id;
   const coach = coachFor(m);
@@ -1476,9 +1483,10 @@ function extract(t){
 
 function agentScreenKey(text){
   const t = String(text || '').trim();
-  const nav = /打开|进入|切到|切换到|跳到|带我去|回到|显示|展示|查看|查一下|看一下|看看/.test(t);
+  const nav = /打开|进入|切到|切换到|跳到|跳转到|跳转|转去|前往|带我去|回到|显示|展示|查看|查一下|看一下|看看/.test(t);
   const query = /我的.*(计划|预约|动作|运动|随访|复查|到店|状态|档案|任务)|预约记录|到店记录|动作怎么样|动作评估结果|计划是什么|今天.*练什么|应该练什么|练什么好|今天练什么|下次.*(预约|到店)|最近.*随访|我.*预约.*(什么|哪|几点|记录)|练了几次|到店几次|能不能练|我.*状态.*(怎么样|如何|是什么|什么情况)|状态怎么样|状态如何|现在状态/.test(t);
-  if(!(nav || query)) return null;
+  const bare = /^(计划|训练计划|个性化计划|预约|我的预约|到店记录|到店历史|随访|复查|动作|动作评估|任务|虚拟任务|首页|状态|档案|我的档案)$/.test(t);
+  if(!(nav || query || bare)) return null;
   if(/计划|练什么|训练安排/.test(t)) return 'plan';
   if(/预约|约课|场馆|课程/.test(t)) return 'appointment';
   if(/到店记录|到店历史|训练记录|历史记录|去过|练了几次|到店几次/.test(t)) return 'visits';
@@ -1650,7 +1658,7 @@ function applyAgentAction(u, text){
   if(a.name === 'create_plan'){
     try {
       const plan = createPlan(db());
-      save(); state.stage = 'planned';
+      state.need = []; state.draft = {}; save(); state.stage = 'planned';
       if(typeof window.__onDataChange === 'function') window.__onDataChange();
       bubble('a', u.reply || ('已生成 ' + plan.version + '：训练 ' + (plan.training || '—') + '；饮食 ' + (plan.diet || '—') + '；睡眠 ' + (plan.sleep || '—') + '。'));
     } catch(err) {
@@ -1699,7 +1707,8 @@ function agentRespond(text){
   const screen = agentScreenKey(text);
   if(!screen) return false;
   const t = String(text || '');
-  const navigate = /打开|进入|切到|切换到|跳到|带我去|回到|显示|展示/.test(t);
+  const navigate = /打开|进入|切到|切换到|跳到|跳转到|跳转|转去|前往|带我去|回到|显示|展示|查看|查一下|看一下|看看/.test(t) ||
+    /^(计划|训练计划|个性化计划|预约|我的预约|到店记录|到店历史|随访|复查|动作|动作评估|任务|虚拟任务|首页|状态|档案|我的档案)$/.test(t);
   const m = db();
   const when = iso => {
     const d = new Date(iso);
@@ -1767,7 +1776,7 @@ function reply(text, u){
   if(!acuteNow && /出计划|生成计划|重新出计划/.test(t)){
     try {
       const plan = createPlan(db());
-      save(); state.stage = 'planned';
+      state.need = []; state.draft = {}; save(); state.stage = 'planned';
       if(typeof window.__onDataChange === 'function') window.__onDataChange();
       bubble('a', `${plan.version} 好了：\n训练：${plan.training || '—'}\n饮食：${plan.diet || '—'}\n睡眠：${plan.sleep || '—'}`);
     } catch(err) {
@@ -1776,7 +1785,7 @@ function reply(text, u){
     return;
   }
   if(!acuteNow && /计划呢|看看计划|我的计划|训练计划/.test(t) && !/打开|进入/.test(t)){
-    agentRespond('我的计划');
+    agentRespond('打开计划');
     return;
   }
   if(!acuteNow && u && u.action && applyAgentAction(u, t)) return;
@@ -1814,7 +1823,7 @@ function reply(text, u){
   if (looksStatus) state.pendingAppt = null;
   const keepPending = !!apptPending && !looksStatus && ((pendingTime && looksTime) || pendingReason);
   const apptIntent = intent === 'appointment' ||
-    /预约|约课|约一节|约个|改约|换个时间|取消预约/.test(t) || keepPending;
+    /预约|约课|约一节|约个|帮我约|约一下|约到|约在|改约|换个时间|取消预约/.test(t) || keepPending;
   if (!acuteNow && apptIntent) {
     const f = (u && u.fields) || {};
     const pending = apptPending;
@@ -2154,7 +2163,7 @@ function reply(text, u){
 
   if((intent === 'plan' || /出计划|生成计划/.test(t)) && (state.stage === 'assessed' || state.stage === 'reviewed')){
     try{
-      const plan = createPlan(db()); save(); state.stage = 'planned';
+      const plan = createPlan(db()); state.need = []; state.draft = {}; save(); state.stage = 'planned';
       const s = plan.schedule || {};
       const row = bubble('a', `${plan.version} 好了：每周 ${s.days_per_week} 次、每次 ${s.minutes_per_session} 分钟，共 ${(plan.actions||[]).length} 个动作。\n训练：${plan.training}\n饮食：${plan.diet}\n睡眠：${plan.sleep}\n限制：${plan.limitations.slice(0,2).join('；')}`);
       actionChip(row, '约课', () => { if(window.__showScreen) window.__showScreen('appointment'); else { const el = document.getElementById('ap-body'); if(el) el.scrollIntoView({behavior:'smooth', block:'center'}); } });
