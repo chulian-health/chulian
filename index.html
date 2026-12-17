@@ -2203,10 +2203,27 @@ function executeCompoundStep(w){
 }
 function executeCompoundBatch(batch){
   state.draft = {}; state.need = []; state.stage = 'idle'; state.last = null; state.pendingAppt = null; state.pendingFollowup = null;
-  for(const w of batch.writes){
+  let navDelay = 0;
+  const steps = batch.steps || batch.writes || [];
+  for(const w of steps){
+    if(w.kind === 'nav' || w.kind === 'read'){
+      const run = () => { try { agentRespond(w.execText); } catch(e) {} };
+      if(navDelay === 0) run(); else setTimeout(run, navDelay);
+      navDelay += 230;
+      continue;
+    }
     try { executeCompoundStep(w); }
     catch(err){ bubble('a', '执行中断：' + (err && err.message || err) + '；后续步骤未执行。', null, 'warn'); break; }
   }
+}
+function compoundScreenName(key){
+  return { home: '首页', state: '今日状态', plan: '个性化计划', visits: '到店记录', appointment: '预约与场馆服务', movement: '动作评估', quest: '虚拟任务', followup: '随访与慢病管理' }[key] || key;
+}
+function compoundReadPreviewLine(step){
+  const key = agentScreenKey(step.execText) || '';
+  const navOpen = /打开|进入|切到|切换到|跳到|跳转到|跳转|转去|前往|带我去|回到|显示|展示|查看|查一下|看一下|看看/.test(step.execText) ||
+    /^(计划|训练计划|个性化计划|预约|我的预约|到店记录|到店历史|随访|复查|动作|动作评估|任务|虚拟任务|首页|状态|档案|我的档案)$/.test(step.execText);
+  return (navOpen ? '打开页面 → ' : '查询 → ') + compoundScreenName(key || 'home');
 }
 function handleCompoundCommand(text){
   const m = db();
@@ -2227,16 +2244,24 @@ function handleCompoundCommand(text){
     bubble('a', '无法执行这组操作：' + v.message + '（未写入任何内容）', null, 'warn');
     return;
   }
-  let readDelay = 0;
-  reads.forEach(r => {
-    const run = () => { try { agentRespond(r.execText); } catch(e) {} };
-    if(readDelay === 0) run(); else setTimeout(run, readDelay);
-    readDelay += 230;
-  });
-  if(!writes.length) return;
+  if(!writes.length){
+    // 纯读/纯导航复合：立即依次执行，不进入确认
+    let readDelay = 0;
+    reads.forEach(r => {
+      const run = () => { try { agentRespond(r.execText); } catch(e) {} };
+      if(readDelay === 0) run(); else setTimeout(run, readDelay);
+      readDelay += 230;
+    });
+    return;
+  }
+  // 存在待确认写入：整组（读/导航 + 写入）都等确认后按原顺序执行，避免提前切页隐藏确认预览
+  const ordered = analysis.steps.filter(s => s.kind !== 'forbidden');
   const lines = [];
-  writes.forEach(w => { compoundStepPreviewLines(w).forEach(line => lines.push(line)); });
-  pendingCompound = { memberId: m.A1_member_id, writes, rawText: text };
+  ordered.forEach(s => {
+    if(isRead(s.kind)) lines.push(compoundReadPreviewLine(s));
+    else compoundStepPreviewLines(s).forEach(line => lines.push(line));
+  });
+  pendingCompound = { memberId: m.A1_member_id, steps: ordered, writes, rawText: text };
   const row = bubble('a', '检测到多个动作，请确认后执行（尚未写入）：\n' + lines.map((l, i) => (i + 1) + '. ' + l).join('\n') + '\n回复“确认”执行，回复“取消”放弃；不会自动签字、不会改动活动限制。');
   actionChip(row, '确认执行', () => { say('确认'); });
   actionChip(row, '取消', () => { say('取消'); });
